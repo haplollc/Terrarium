@@ -11,6 +11,7 @@ import XCTest
 
 final class TerrariumTests: XCTestCase {
 
+    @MainActor
     func testPublicAPISurfaceCompiles() {
         // Each of these references is a smoke test that the public type
         // exists and is exported. If any go red, the package API has

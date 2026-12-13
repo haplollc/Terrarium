@@ -405,6 +405,10 @@ You usually don't need this for matplotlib — Terrarium auto-renders open figur
 
 ### Where things live at runtime
 
+The native installer accepts pure Python 3 wheels from [PyPI](https://docs.pypi.org/api/json/) up to 128 MiB compressed and 384 MiB extracted. It checks status, size, SHA-256 and archive contents before moving imports into place. Source distributions, native wheels, shared top-level folders and wheels requiring relocation are unsupported. The digest verifies the selected bytes against the package index. Code from a package can still access the host’s resources when executed. Only install packages from maintainers you trust.
+
+Run the Terrarium scheme’s tests on an iOS simulator after setup. Set the test process environment variable `TERRARIUM_LIVE_WHEEL=1` for the optional public download and removal check. The test only writes to a temporary test folder.
+
 - **CPython user-installed packages**: `~/Library/Application Support/Terrarium/site-packages/` — persists across launches, deletes when the app is uninstalled.
 - **Pyodide-installed packages**: IndexedDB inside the hidden WebView's persistent data store. The bridge mounts an IDBFS-backed FS at `/persist` and `sync()`s after every install/uninstall.
 - **Bundled Python stdlib + 30 default packages**: Inside the `Terrarium_Terrarium.bundle/` SwiftPM resource bundle — auto-located via `Bundle.module`.

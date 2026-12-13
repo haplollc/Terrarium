@@ -39,6 +39,10 @@ public struct PythonPackage: Identifiable, Codable, Equatable, Hashable {
     /// Dependencies of this package.
     public var dependencies: [String]
 
+    /// Exact top-level imports installed by this wheel. Optional so package
+    /// lists written by older releases continue to decode.
+    var installedEntries: [String]?
+
     public init(
         name: String,
         version: String? = nil,

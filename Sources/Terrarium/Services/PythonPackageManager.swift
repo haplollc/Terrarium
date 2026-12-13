@@ -7,7 +7,6 @@
 
 import Foundation
 import Combine
-import ZIPFoundation
 
 /// Manages Python package installation and removal.
 @MainActor
@@ -26,6 +25,7 @@ public final class PythonPackageManager: ObservableObject {
     private let configuration: PythonConfiguration
     private let fileManager = FileManager.default
     private let session = URLSession.shared
+    private var activeInstalls = Set<String>()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -95,10 +95,11 @@ public final class PythonPackageManager: ObservableObject {
         }
     }
 
-    private func saveInstalledPackages() async throws {
-        let metadata = PackagesMetadata(packages: installedPackages, lastModified: Date())
+    private func saveInstalledPackages(_ proposed: [PythonPackage]) throws {
+        let metadata = PackagesMetadata(packages: proposed.filter { !$0.isBundled }, lastModified: Date())
         let data = try encoder.encode(metadata)
-        try data.write(to: packagesMetadataURL)
+        try data.write(to: packagesMetadataURL, options: .atomic)
+        installedPackages = proposed
     }
 
     private func updateAvailablePackagesStatus() {
@@ -123,12 +124,18 @@ public final class PythonPackageManager: ObservableObject {
         packageName: String,
         onProgress: ((String) -> Void)? = nil
     ) async throws {
-        let normalizedName = packageName.lowercased().trimmingCharacters(in: .whitespaces)
+        let normalizedName = try PythonWheel.normalized(packageName)
 
         // Check if already installed
-        if installedPackages.contains(where: { $0.name.lowercased() == normalizedName }) {
+        if installedPackages.contains(where: { (try? PythonWheel.normalized($0.name)) == normalizedName }) {
             return
         }
+
+        guard !activeInstalls.contains(normalizedName) else {
+            throw PythonError.packageInstallFailed("An installation is already in progress for this package.")
+        }
+        activeInstalls.insert(normalizedName)
+        defer { activeInstalls.remove(normalizedName) }
 
         // Check if package requires native extensions
         if BuiltinPackages.requiresNativeExtensions(normalizedName) {
@@ -147,31 +154,21 @@ public final class PythonPackageManager: ObservableObject {
 
             // Download the package (with byte-level progress)
             let downloadedURL = try await downloadPackage(info: packageInfo, onProgress: onProgress)
+            defer { try? fileManager.removeItem(at: downloadedURL) }
             packageStates[normalizedName] = .installing(progress: 0.6)
 
-            // Extract to site-packages
-            try await extractPackage(from: downloadedURL, info: packageInfo)
+            let contents = try await WheelContents.stage(file: downloadedURL,
+                                                         under: configuration.tempDirectory,
+                                                         infoName: packageInfo.infoName)
+            defer { try? fileManager.removeItem(at: contents.directory) }
             packageStates[normalizedName] = .installing(progress: 0.9)
 
-            // Add to installed packages
-            var package = PythonPackage(
-                name: packageInfo.name,
-                version: packageInfo.version,
-                description: packageInfo.description,
-                isInstalled: true,
-                isPurePython: true,
-                installedAt: Date(),
-                dependencies: packageInfo.dependencies
+            let package = PythonPackage(
+                name: packageInfo.name, version: packageInfo.version,
+                description: packageInfo.description, isInstalled: true, isPurePython: true,
+                installedAt: Date(), dependencies: packageInfo.dependencies
             )
-
-            // Calculate size
-            let packageDir = configuration.sitePackagesDirectory.appendingPathComponent(normalizedName)
-            package.sizeBytes = calculateDirectorySize(at: packageDir)
-
-            installedPackages.append(package)
-            try await saveInstalledPackages()
-            updateAvailablePackagesStatus()
-
+            try commit(package, files: contents)
             packageStates[normalizedName] = .installed
 
         } catch {
@@ -180,37 +177,49 @@ public final class PythonPackageManager: ObservableObject {
         }
     }
 
-    /// Uninstall a Python package.
-    public func uninstall(packageName: String) async throws {
-        let normalizedName = packageName.lowercased()
+    func commit(_ package: PythonPackage, files: WheelContents) throws {
+        var recorded = package
+        recorded.sizeBytes = files.bytes
+        recorded.installedEntries = files.entries
+        try files.move(to: configuration.sitePackagesDirectory) {
+            try saveInstalledPackages(installedPackages + [recorded])
+        }
+        updateAvailablePackagesStatus()
+    }
 
-        // Prevent uninstalling bundled packages
-        if BuiltinPackages.isBundled(normalizedName) {
+    /// Uninstall the files we recorded. Legacy metadata had no receipt, so
+    /// retain the original directory-only behavior for those packages.
+    public func uninstall(packageName: String) async throws {
+        let normalizedName = try PythonWheel.normalized(packageName)
+        guard let index = installedPackages.firstIndex(where: {
+            (try? PythonWheel.normalized($0.name)) == normalizedName
+        }) else { throw PythonError.packageNotFound(packageName) }
+        let package = installedPackages[index]
+        guard !package.isBundled, !BuiltinPackages.isBundled(package.name) else {
             throw PythonError.packageUninstallFailed(
                 "'\(packageName)' is a bundled package and cannot be uninstalled."
             )
         }
-
-        guard let index = installedPackages.firstIndex(where: { $0.name.lowercased() == normalizedName }) else {
-            throw PythonError.packageNotFound(packageName)
-        }
-
         packageStates[normalizedName] = .uninstalling
-
+        let directory = configuration.sitePackagesDirectory
+        let staging = configuration.tempDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         do {
-            // Remove package directory
-            let packageDir = configuration.sitePackagesDirectory.appendingPathComponent(normalizedName)
-            if fileManager.fileExists(atPath: packageDir.path) {
-                try fileManager.removeItem(at: packageDir)
+            try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+            var next = installedPackages
+            next.remove(at: index)
+            let names = (package.installedEntries ?? [package.name.lowercased()]).filter {
+                fileManager.fileExists(atPath: directory.appendingPathComponent($0).path)
             }
-
-            installedPackages.remove(at: index)
-            try await saveInstalledPackages()
+            let files = WheelContents(directory: directory, entries: names, bytes: 0)
+            try files.move(to: staging) { try saveInstalledPackages(next) }
+            try? fileManager.removeItem(at: staging)
             updateAvailablePackagesStatus()
-
             packageStates[normalizedName] = .notInstalled
-
         } catch {
+            // Never delete a nonempty recovery directory after a failed rollback.
+            if (try? fileManager.contentsOfDirectory(atPath: staging.path).isEmpty) == true {
+                try? fileManager.removeItem(at: staging)
+            }
             packageStates[normalizedName] = .failed(error.localizedDescription)
             throw PythonError.packageUninstallFailed(error.localizedDescription)
         }
@@ -218,235 +227,33 @@ public final class PythonPackageManager: ObservableObject {
 
     // MARK: - PyPI Integration
 
-    private func fetchPackageInfo(name: String) async throws -> PyPIPackageInfo {
-        let url = URL(string: "https://pypi.org/pypi/\(name)/json")!
-
+    private func fetchPackageInfo(name: String) async throws -> PythonWheel {
+        let normalized = try PythonWheel.normalized(name)
+        let url = URL(string: "https://pypi.org/pypi/")!
+            .appendingPathComponent(normalized).appendingPathComponent("json")
         let (data, response) = try await session.data(from: url)
-
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            throw PythonError.packageNotFound(name)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw PythonError.packageNotFound(normalized)
         }
-
-        let pypiResponse = try JSONDecoder().decode(PyPIResponse.self, from: data)
-
-        return PyPIPackageInfo(
-            name: pypiResponse.info.name,
-            version: pypiResponse.info.version,
-            description: pypiResponse.info.summary,
-            downloadURL: findPureWheelURL(in: pypiResponse.urls) ?? pypiResponse.urls.first?.url,
-            dependencies: parseRequiresDist(pypiResponse.info.requires_dist)
-        )
-    }
-
-    private func findPureWheelURL(in urls: [PyPIURL]) -> String? {
-        // Prefer pure Python wheels (py3-none-any)
-        for url in urls {
-            if url.packagetype == "bdist_wheel" &&
-               (url.filename.contains("py3-none-any") || url.filename.contains("py2.py3-none-any")) {
-                return url.url
-            }
-        }
-
-        // Fall back to sdist
-        return urls.first(where: { $0.packagetype == "sdist" })?.url
-    }
-
-    private func parseRequiresDist(_ requiresDist: [String]?) -> [String] {
-        guard let requires = requiresDist else { return [] }
-
-        return requires.compactMap { req -> String? in
-            // Parse requirement string like "requests (>=2.0)" or "typing-extensions ; python_version < '3.8'"
-            let parts = req.components(separatedBy: CharacterSet(charactersIn: " ;(<>="))
-            return parts.first?.trimmingCharacters(in: .whitespaces)
-        }
+        return try PythonWheel.release(named: normalized, from: data)
     }
 
     private func downloadPackage(
-        info: PyPIPackageInfo,
-        onProgress: ((String) -> Void)? = nil
+        info: PythonWheel, onProgress: ((String) -> Void)? = nil
     ) async throws -> URL {
-        guard let downloadURLString = info.downloadURL,
-              let downloadURL = URL(string: downloadURLString) else {
-            throw PythonError.packageInstallFailed("No download URL available for \(info.name)")
+        let reporter = WheelProgress(onProgress)
+        defer { reporter.finish() }
+        onProgress?("  Downloading \(info.fileURL.lastPathComponent)\n     \(WheelProgress.progressBar(fraction: 0))   0%")
+        let (file, response) = try await session.download(from: info.fileURL, delegate: reporter)
+        do {
+            try await info.verify(file: file, response: response)
+            try Task.checkCancellation()
+            reporter.report(info.byteCount, of: info.byteCount)
+            return file
+        } catch {
+            try? fileManager.removeItem(at: file)
+            throw error
         }
-
-        // Fast path: no progress callback wanted, use the simple async API.
-        guard let onProgress else {
-            let (tempURL, _) = try await session.download(from: downloadURL)
-            let dest = configuration.downloadsDirectory.appendingPathComponent("\(info.name)-\(info.version).whl")
-            try? fileManager.removeItem(at: dest)
-            try fileManager.moveItem(at: tempURL, to: dest)
-            return dest
-        }
-
-        // Slow path: stream byte-level progress lines.
-        //
-        // We use a manual `downloadTask` + KVO on `task.progress` because
-        // URLSession's async API doesn't expose a progress callback. The
-        // observer fires on a background queue per chunk; we throttle to
-        // ~2% increments so the UI doesn't render hundreds of frames.
-        let filename = "\(info.name)-\(info.version).whl"
-        let initialBar = Self.progressBar(fraction: 0.0)
-        onProgress("  Downloading \(filename)\n     \(initialBar)   0%  fetching size…")
-
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
-            let task = session.downloadTask(with: downloadURL) { tempURL, _, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                guard let tempURL else {
-                    continuation.resume(throwing: PythonError.packageInstallFailed("download produced no temp URL"))
-                    return
-                }
-                let dest = self.configuration.downloadsDirectory.appendingPathComponent(filename)
-                try? self.fileManager.removeItem(at: dest)
-                do {
-                    try self.fileManager.moveItem(at: tempURL, to: dest)
-                    continuation.resume(returning: dest)
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-
-            // Hold the KVO observation alive for the lifetime of the task.
-            // Captured here, dropped when we resume the continuation.
-            final class ObservationBox { var observation: NSKeyValueObservation? }
-            let box = ObservationBox()
-            var lastReportedFraction: Double = -1
-            box.observation = task.progress.observe(\.fractionCompleted, options: [.new]) { progress, _ in
-                let frac = progress.fractionCompleted
-                guard progress.totalUnitCount > 0 else { return }
-                // Only emit on ~2% changes (or completion) to keep the
-                // UI render rate sane.
-                if frac - lastReportedFraction < 0.02 && frac < 1.0 { return }
-                lastReportedFraction = frac
-                let bar = Self.progressBar(fraction: frac)
-                let written = Self.humanBytes(progress.completedUnitCount)
-                let total = Self.humanBytes(progress.totalUnitCount)
-                let line = "\r     \(bar) \(String(format: "%3d", Int(frac * 100)))%  \(written)/\(total)"
-                Task { @MainActor in onProgress(line) }
-            }
-
-            task.resume()
-            // Keep the box from being deallocated until the task completes.
-            // We do this by re-checking it inside the completion handler
-            // path above (implicit via closure capture).
-            _ = box
-        }
-    }
-
-    /// Render a pip-style heavy/light horizontal-rule progress bar.
-    private static func progressBar(fraction: Double, width: Int = 32) -> String {
-        let clamped = max(0.0, min(1.0, fraction))
-        let filled = Int((Double(width) * clamped).rounded())
-        let empty = max(0, width - filled)
-        return String(repeating: "━", count: filled) + String(repeating: "╺", count: empty)
-    }
-
-    /// "62.0 KB" / "18.0 MB" style. Matches what pip prints.
-    private static func humanBytes(_ bytes: Int64) -> String {
-        let b = Double(bytes)
-        if b >= 1_000_000 { return String(format: "%.1f MB", b / 1_000_000) }
-        if b >= 1_000     { return String(format: "%.1f KB", b / 1_000) }
-        return "\(bytes) B"
-    }
-
-    /// Extract a wheel file to site-packages.
-    /// Wheels are ZIP archives with a specific structure.
-    private func extractPackage(from archiveURL: URL, info: PyPIPackageInfo) async throws {
-        let sitePackages = configuration.sitePackagesDirectory
-
-        // Create a temporary extraction directory
-        let tempExtractDir = configuration.tempDirectory.appendingPathComponent(UUID().uuidString)
-        try fileManager.createDirectory(at: tempExtractDir, withIntermediateDirectories: true)
-
-        defer {
-            // Clean up temp directory
-            try? fileManager.removeItem(at: tempExtractDir)
-        }
-
-        // Extract the wheel (which is a ZIP file)
-        try fileManager.unzipItem(at: archiveURL, to: tempExtractDir)
-
-        // Find and move package directories to site-packages
-        // Wheel structure: package_name/, package_name.dist-info/, etc.
-        let extractedContents = try fileManager.contentsOfDirectory(at: tempExtractDir, includingPropertiesForKeys: [.isDirectoryKey])
-
-        for itemURL in extractedContents {
-            let isDirectory = (try? itemURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            guard isDirectory else { continue }
-
-            let itemName = itemURL.lastPathComponent
-
-            // Skip __pycache__ directories
-            if itemName == "__pycache__" { continue }
-
-            // Determine destination
-            let destinationURL = sitePackages.appendingPathComponent(itemName)
-
-            // Remove existing version if present
-            if fileManager.fileExists(atPath: destinationURL.path) {
-                try fileManager.removeItem(at: destinationURL)
-            }
-
-            // Move to site-packages
-            try fileManager.moveItem(at: itemURL, to: destinationURL)
-        }
-
-        // Also handle single-file packages (e.g., six.py)
-        let pyFiles = extractedContents.filter { $0.pathExtension == "py" }
-        for pyFile in pyFiles {
-            let destinationURL = sitePackages.appendingPathComponent(pyFile.lastPathComponent)
-            if fileManager.fileExists(atPath: destinationURL.path) {
-                try fileManager.removeItem(at: destinationURL)
-            }
-            try fileManager.moveItem(at: pyFile, to: destinationURL)
-        }
-
-        // Clean up the downloaded wheel file
-        try? fileManager.removeItem(at: archiveURL)
-    }
-
-    /// Extract a source distribution (.tar.gz) to site-packages.
-    /// This is a fallback when no wheel is available.
-    private func extractSourceDistribution(from archiveURL: URL, info: PyPIPackageInfo) async throws {
-        // For source distributions, we need to:
-        // 1. Extract the tarball
-        // 2. Find the package directory (usually named like package_name/)
-        // 3. Copy Python files to site-packages
-
-        // This is a simplified implementation - real pip does much more
-        let sitePackages = configuration.sitePackagesDirectory
-        let packageDir = sitePackages.appendingPathComponent(info.name.lowercased().replacingOccurrences(of: "-", with: "_"))
-
-        // Create package directory
-        try fileManager.createDirectory(at: packageDir, withIntermediateDirectories: true)
-
-        // For now, create a placeholder - full sdist support would require
-        // running setup.py or parsing pyproject.toml
-        let initURL = packageDir.appendingPathComponent("__init__.py")
-        let initContent = """
-        # Package: \(info.name) v\(info.version)
-        # Note: This package was installed from source distribution.
-        # Some features may not be available.
-        __version__ = "\(info.version)"
-        """
-        try initContent.write(to: initURL, atomically: true, encoding: .utf8)
-    }
-
-    private func calculateDirectorySize(at url: URL) -> Int64 {
-        var size: Int64 = 0
-        let enumerator = fileManager.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey])
-
-        while let fileURL = enumerator?.nextObject() as? URL {
-            if let fileSize = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                size += Int64(fileSize)
-            }
-        }
-
-        return size
     }
 
     // MARK: - Search
@@ -464,34 +271,6 @@ public final class PythonPackageManager: ObservableObject {
 
         return filtered
     }
-}
-
-// MARK: - PyPI Response Models
-
-private struct PyPIResponse: Codable {
-    let info: PyPIInfo
-    let urls: [PyPIURL]
-}
-
-private struct PyPIInfo: Codable {
-    let name: String
-    let version: String
-    let summary: String?
-    let requires_dist: [String]?
-}
-
-private struct PyPIURL: Codable {
-    let filename: String
-    let url: String
-    let packagetype: String
-}
-
-private struct PyPIPackageInfo {
-    let name: String
-    let version: String
-    let description: String?
-    let downloadURL: String?
-    let dependencies: [String]
 }
 
 private struct PackagesMetadata: Codable {
